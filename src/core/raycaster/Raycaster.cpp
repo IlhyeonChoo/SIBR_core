@@ -15,6 +15,53 @@
 
 namespace sibr
 {
+	namespace
+	{
+		void rtcIntersect1Compat(RTCScene scene, RTCRayHit* rayhit)
+		{
+#if RTC_VERSION_MAJOR >= 4
+			rtcIntersect1(scene, rayhit, nullptr);
+#else
+			RTCIntersectContext context;
+			rtcInitIntersectContext(&context);
+			rtcIntersect1(scene, &context, rayhit);
+#endif
+		}
+
+		void rtcIntersect8Compat(const int* valid, RTCScene scene, RTCRayHit8* rayhit)
+		{
+#if RTC_VERSION_MAJOR >= 4
+			rtcIntersect8(valid, scene, rayhit, nullptr);
+#else
+			RTCIntersectContext context;
+			rtcInitIntersectContext(&context);
+			rtcIntersect8(valid, scene, &context, rayhit);
+#endif
+		}
+
+		void rtcOccluded1Compat(RTCScene scene, RTCRay* ray)
+		{
+#if RTC_VERSION_MAJOR >= 4
+			rtcOccluded1(scene, ray, nullptr);
+#else
+			RTCIntersectContext context;
+			rtcInitIntersectContext(&context);
+			rtcOccluded1(scene, &context, ray);
+#endif
+		}
+
+		void rtcOccluded8Compat(const int* valid, RTCScene scene, RTCRay8* ray)
+		{
+#if RTC_VERSION_MAJOR >= 4
+			rtcOccluded8(valid, scene, ray, nullptr);
+#else
+			RTCIntersectContext context;
+			rtcInitIntersectContext(&context);
+			rtcOccluded8(valid, scene, &context, ray);
+#endif
+		}
+	}
+
 	/*static*/ SIBR_RAYCASTER_EXPORT const Raycaster::geomId		Raycaster::InvalidGeomId = RTC_INVALID_GEOMETRY_ID;
 	/*static*/ bool													Raycaster::g_initRegisterFlag = false;
 	/*static*/ Raycaster::RTCDevicePtr								Raycaster::g_device = nullptr;
@@ -208,9 +255,7 @@ namespace sibr
 			SIBR_ERR << "cannot initialize embree, failed cast rays." << std::endl;
 		else
 		{
-			RTCIntersectContext context;
-			rtcInitIntersectContext(&context);
-			rtcOccluded1(*_scene.get(), &context, &ray);
+			rtcOccluded1Compat(*_scene.get(), &ray);
 		}
 		return ray.tfar < 0.0f;
 	}
@@ -237,9 +282,7 @@ namespace sibr
 			SIBR_ERR << "cannot initialize embree, failed cast rays." << std::endl;
 		else
 		{
-			RTCIntersectContext context;
-			rtcInitIntersectContext(&context);
-			rtcOccluded8(valid8, *_scene.get(), &context, &ray);
+			rtcOccluded8Compat(valid8, *_scene.get(), &ray);
 		}
 
 		std::array<bool, 8> res;
@@ -272,9 +315,7 @@ namespace sibr
 			SIBR_ERR << "cannot initialize embree, failed cast rays." << std::endl;
 		else
 		{
-			RTCIntersectContext context;
-			rtcInitIntersectContext(&context);
-			rtcIntersect1(*_scene.get(), &context, &rh);
+			rtcIntersect1Compat(*_scene.get(), &rh);
 			rh.hit.Ng_x = -rh.hit.Ng_x; // EMBREE_FIXME: only correct for triangles,quads, and subdivision surfaces
 			rh.hit.Ng_y = -rh.hit.Ng_y;
 			rh.hit.Ng_z = -rh.hit.Ng_z;
@@ -319,9 +360,7 @@ namespace sibr
 			SIBR_ERR << "cannot initialize embree, failed cast rays." << std::endl;
 		else
 		{
-			RTCIntersectContext context;
-			rtcInitIntersectContext(&context);
-			rtcIntersect8(valid8.data(), *_scene.get(), &context, &rh);
+			rtcIntersect8Compat(valid8.data(), *_scene.get(), &rh);
 		}
 
 		std::array<RayHit, 8> res;
