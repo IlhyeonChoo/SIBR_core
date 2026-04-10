@@ -135,7 +135,7 @@ namespace sibr {
 			close();
 			return;
 		}
-		pFormatCtx->oformat = fmt;
+		pFormatCtx->oformat = const_cast<AVOutputFormat*>(fmt);
 
 		const bool isH264 = pFormatCtx->oformat->video_codec == AV_CODEC_ID_H264;
 		if(isH264){
