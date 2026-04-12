@@ -65,7 +65,7 @@ namespace sibr
 
 	static void glfwKeyboardCallback(GLFWwindow* window, int key, int scancode, int action, int mods)
 	{
-		key = std::max(0, key);
+		key = (std::max)(0, key);
 
 		// We only pass the key input to our code if the interface isn't currently using it.
 		if (!ImGui::GetIO().WantCaptureKeyboard) {
@@ -139,6 +139,12 @@ namespace sibr
 		{
 			SIBR_LOG << "Initialization of GLFW" << std::endl;
 			glfwSetErrorCallback(glfwErrorCallback);
+
+#ifdef GLFW_PLATFORM_NULL
+			if (args.offscreen) {
+				glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_NULL);
+			}
+#endif
 
 			if (!glfwInit())
 				SIBR_ERR << "cannot init glfw" << std::endl;
