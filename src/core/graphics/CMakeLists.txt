@@ -55,6 +55,9 @@ if (NOT WIN32)
  		rt m dl X11 pthread Xrandr Xinerama Xxf86vm Xcursor
 		# X11 Xi Xrandr Xxf86vm Xinerama Xcursor dl rt m pthread
 	)
+	if (EGL_FOUND)
+		target_link_libraries(${PROJECT_NAME} ${EGL_LIBRARIES})
+	endif()
 endif()
 
 add_definitions(-DSIBR_GRAPHICS_EXPORTS -DIMGUI_EXPORTS -DBOOST_ALL_DYN_LINK)

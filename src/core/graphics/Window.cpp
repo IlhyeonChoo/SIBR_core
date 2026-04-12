@@ -20,6 +20,10 @@
 #include "imgui_impl_glfw_gl3.h"
 
 #include <regex>
+#ifdef GLEW_EGL
+#include <EGL/eglext.h>
+#include <cstdlib>
+#endif
 
 namespace sibr
 {
@@ -127,30 +131,90 @@ namespace sibr
 	///////////////////////////////////////////////////////////////////////////
 
 	static int windowCounter = 0;
+	static bool glfwBackendInitialized = false;
+
+#ifdef GLEW_EGL
+	static bool hasDisplayServerEnvironment()
+	{
+		const char* display = std::getenv("DISPLAY");
+		if (display != nullptr && display[0] != '\0') {
+			return true;
+		}
+		const char* waylandDisplay = std::getenv("WAYLAND_DISPLAY");
+		return waylandDisplay != nullptr && waylandDisplay[0] != '\0';
+	}
+
+	static bool shouldUseDirectHeadlessEGL(const WindowArgs& args)
+	{
+		return args.offscreen && !hasDisplayServerEnvironment();
+	}
+
+	static EGLDisplay createHeadlessEGLDisplay()
+	{
+		auto queryDevices = reinterpret_cast<PFNEGLQUERYDEVICESEXTPROC>(eglGetProcAddress("eglQueryDevicesEXT"));
+		auto getPlatformDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
+
+		if (queryDevices != nullptr && getPlatformDisplay != nullptr) {
+			EGLDeviceEXT devices[8] = {};
+			EGLint deviceCount = 0;
+			if (queryDevices(8, devices, &deviceCount) == EGL_TRUE) {
+				for (EGLint deviceIndex = 0; deviceIndex < deviceCount; ++deviceIndex) {
+					EGLDisplay display = getPlatformDisplay(EGL_PLATFORM_DEVICE_EXT, devices[deviceIndex], nullptr);
+					if (display != EGL_NO_DISPLAY) {
+						return display;
+					}
+				}
+			}
+		}
+
+#ifdef EGL_PLATFORM_SURFACELESS_MESA
+		if (getPlatformDisplay != nullptr) {
+			EGLDisplay display = getPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
+			if (display != EGL_NO_DISPLAY) {
+				return display;
+			}
+		}
+#endif
+
+		return eglGetDisplay(EGL_DEFAULT_DISPLAY);
+	}
+#endif
 
 	/*static*/ bool			Window::contextIsRunning( void )
 	{
 		return windowCounter > 0;
 	}
 
-	Window::AutoInitializer::AutoInitializer( const WindowArgs & args ) : _useGUI(!args.no_gui && !args.offscreen)
+	Window::AutoInitializer::AutoInitializer( const WindowArgs & args )
+		: _useGUI(!args.no_gui && !args.offscreen)
+#ifdef GLEW_EGL
+		, _useGLFWBackend(!shouldUseDirectHeadlessEGL(args))
+#else
+		, _useGLFWBackend(true)
+#endif
 	{
 		if (windowCounter == 0)
 		{
-			SIBR_LOG << "Initialization of GLFW" << std::endl;
-			glfwSetErrorCallback(glfwErrorCallback);
+			if (_useGLFWBackend) {
+				SIBR_LOG << "Initialization of GLFW" << std::endl;
+				glfwSetErrorCallback(glfwErrorCallback);
 
 #ifdef GLFW_PLATFORM_NULL
-			if (args.offscreen) {
-				glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_NULL);
-			}
+				if (args.offscreen) {
+					glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_NULL);
+				}
 #endif
 
-			if (!glfwInit())
-				SIBR_ERR << "cannot init glfw" << std::endl;
-			if (!args.offscreen)
-				sibr::Input::global().key().clearStates();
-
+				if (!glfwInit()) {
+					SIBR_ERR << "cannot init glfw" << std::endl;
+				}
+				glfwBackendInitialized = true;
+				if (!args.offscreen) {
+					sibr::Input::global().key().clearStates();
+				}
+			} else {
+				SIBR_LOG << "Initialization of direct headless EGL" << std::endl;
+			}
 		}
 		++windowCounter;
 	}
@@ -160,23 +224,25 @@ namespace sibr
 		--windowCounter;
 		if (windowCounter == 0)
 		{
-			if(_useGUI) {
+			if (_useGUI && glfwBackendInitialized) {
 				ImGui_ImplGlfwGL3_Shutdown();	/// \todo TODO: not sure if safe with multi-context
 				ImGui::DestroyContext();
 			}
-			glfwSetErrorCallback(nullptr);
-			SIBR_LOG << "Deinitialization of GLFW" << std::endl;
-			glfwTerminate();
+			if (glfwBackendInitialized) {
+				glfwSetErrorCallback(nullptr);
+				SIBR_LOG << "Deinitialization of GLFW" << std::endl;
+				glfwTerminate();
+				glfwBackendInitialized = false;
+			}
 		}
 	}
 
 	Window::Window(uint w, uint h, const std::string& title, const WindowArgs & args, const std::string& defaultSettingsFilename) 
 		: _hiddenInit(args), _useGUI(!args.no_gui && !args.offscreen), _shouldClose(false) 
 	{
-		
 		setup(w, h, title, args, defaultSettingsFilename);
 
-		if (!(args.fullscreen)) {
+		if (!(args.fullscreen) && _glfwWin) {
 			glfwSetWindowPos(_glfwWin.get(), 200, 200);
 		}
 	}
@@ -196,17 +262,43 @@ namespace sibr
 		else {
 			winSize = desktopSize();
 		}
-		
-		// Here autoInitializer is already initialized, thus glfwInit() has been called
+
 		setup(winSize.x() - 2*margins.x(), winSize.y() - 2*margins.y(), title, args, defaultSettingsFilename);
 
-		if (!(args.fullscreen)) {
+		if (!(args.fullscreen) && _glfwWin) {
 			glfwSetWindowPos(_glfwWin.get(), margins.x(), margins.y());
 		}
+	}
 
+	Window::~Window()
+	{
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			eglMakeCurrent(_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+			if (_eglContext != EGL_NO_CONTEXT) {
+				eglDestroyContext(_eglDisplay, _eglContext);
+				_eglContext = EGL_NO_CONTEXT;
+			}
+			if (_eglSurface != EGL_NO_SURFACE) {
+				eglDestroySurface(_eglDisplay, _eglSurface);
+				_eglSurface = EGL_NO_SURFACE;
+			}
+			if (_eglDisplay != EGL_NO_DISPLAY) {
+				eglTerminate(_eglDisplay);
+				_eglDisplay = EGL_NO_DISPLAY;
+			}
+		}
+#endif
 	}
 
 	void Window::swapBuffer(void) {
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			glFlush();
+			eglSwapBuffers(_eglDisplay, _eglSurface);
+			return;
+		}
+#endif
 		if (_useGUI) {
 			glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, -1, "ImGui interface");
 			ImGui::Render();
@@ -214,11 +306,10 @@ namespace sibr
 			glPopDebugGroup();
 		}
 		glfwSwapBuffers(_glfwWin.get());
-		// Keep the call below in all cases to avoid accumulating all interfaces in one frame.
 		if (_useGUI)
 			ImGui_ImplGlfwGL3_NewFrame();
 	}
-	
+
 	void Window::resetSettingsToDefault() {
 		std::string iniFilename = ImGui::GetIO().IniFilename;
 		if(iniFilename != "" && fileExists(iniFilename)) {
@@ -265,50 +356,128 @@ namespace sibr
 		// IMPORTANT NOTE: if you got compatibility problem with old opengl function,
 		// try to load compat 3.2 instead of core 4.2
 
-		glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
-		glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
-		glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_COMPAT_PROFILE);
+		_size = Vector2i(width, height);
+		_position = Vector2i(0, 0);
 
 #ifdef GLEW_EGL
-		glfwWindowHint(GLFW_CONTEXT_CREATION_API, (args.offscreen) ?
-													GLFW_EGL_CONTEXT_API :
-													GLFW_NATIVE_CONTEXT_API);
+		if (shouldUseDirectHeadlessEGL(args)) {
+			_usesHeadlessEGL = true;
+			_eglDisplay = createHeadlessEGLDisplay();
+			if (_eglDisplay == EGL_NO_DISPLAY) {
+				SIBR_ERR << "failed to get EGL display for headless rendering" << std::endl;
+			}
+
+			EGLint eglMajor = 0;
+			EGLint eglMinor = 0;
+			if (!eglInitialize(_eglDisplay, &eglMajor, &eglMinor)) {
+				SIBR_ERR << "failed to initialize EGL for headless rendering" << std::endl;
+			}
+			if (!eglBindAPI(EGL_OPENGL_API)) {
+				SIBR_ERR << "failed to bind OpenGL API for headless EGL" << std::endl;
+			}
+
+			const EGLint configAttribs[] = {
+				EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+				EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+				EGL_RED_SIZE, 8,
+				EGL_GREEN_SIZE, 8,
+				EGL_BLUE_SIZE, 8,
+				EGL_ALPHA_SIZE, 8,
+				EGL_DEPTH_SIZE, 24,
+				EGL_STENCIL_SIZE, 8,
+				EGL_NONE
+			};
+
+			EGLConfig config = nullptr;
+			EGLint configCount = 0;
+			if (!eglChooseConfig(_eglDisplay, configAttribs, &config, 1, &configCount) || configCount == 0) {
+				SIBR_ERR << "failed to choose EGL config for headless rendering" << std::endl;
+			}
+
+			const EGLint surfaceAttribs[] = {
+				EGL_WIDTH, width,
+				EGL_HEIGHT, height,
+				EGL_NONE
+			};
+			_eglSurface = eglCreatePbufferSurface(_eglDisplay, config, surfaceAttribs);
+			if (_eglSurface == EGL_NO_SURFACE) {
+				SIBR_ERR << "failed to create EGL pbuffer surface for headless rendering" << std::endl;
+			}
+
+			auto tryCreateContext = [&](const EGLint* attrs) -> bool {
+				_eglContext = eglCreateContext(_eglDisplay, config, EGL_NO_CONTEXT, attrs);
+				return _eglContext != EGL_NO_CONTEXT;
+			};
+
+			const EGLint contextAttribs45Compat[] = {
+				EGL_CONTEXT_MAJOR_VERSION, 4,
+				EGL_CONTEXT_MINOR_VERSION, 5,
+				EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT,
+				EGL_NONE
+			};
+			const EGLint contextAttribs45[] = {
+				EGL_CONTEXT_MAJOR_VERSION, 4,
+				EGL_CONTEXT_MINOR_VERSION, 5,
+				EGL_NONE
+			};
+			const EGLint contextAttribs43[] = {
+				EGL_CONTEXT_MAJOR_VERSION, 4,
+				EGL_CONTEXT_MINOR_VERSION, 3,
+				EGL_NONE
+			};
+			const EGLint contextAttribsFallback[] = { EGL_NONE };
+
+			if (!tryCreateContext(contextAttribs45Compat)
+				&& !tryCreateContext(contextAttribs45)
+				&& !tryCreateContext(contextAttribs43)
+				&& !tryCreateContext(contextAttribsFallback)) {
+				SIBR_ERR << "failed to create EGL OpenGL context for headless rendering" << std::endl;
+			}
+		} else
+#endif
+		{
+			glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+			glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
+			glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_COMPAT_PROFILE);
+
+#ifdef GLEW_EGL
+			glfwWindowHint(GLFW_CONTEXT_CREATION_API, (args.offscreen) ?
+										GLFW_EGL_CONTEXT_API :
+										GLFW_NATIVE_CONTEXT_API);
 #else
-		if(args.offscreen) SIBR_WRG << "Offscreen enabled without EGL implementation. Using native context (Offscreen might run into issues if no real display is available)." << std::endl;
+			if(args.offscreen) SIBR_WRG << "Offscreen enabled without EGL implementation. Using native context (Offscreen might run into issues if no real display is available)." << std::endl;
 #endif
 
-		glfwWindowHint(GLFW_RED_BITS, 8);
-		glfwWindowHint(GLFW_GREEN_BITS, 8);
-		glfwWindowHint(GLFW_BLUE_BITS, 8);
-		glfwWindowHint(GLFW_ALPHA_BITS, 8);
-		glfwWindowHint(GLFW_DEPTH_BITS, 24);
-		glfwWindowHint(GLFW_STENCIL_BITS, 8);
+			glfwWindowHint(GLFW_RED_BITS, 8);
+			glfwWindowHint(GLFW_GREEN_BITS, 8);
+			glfwWindowHint(GLFW_BLUE_BITS, 8);
+			glfwWindowHint(GLFW_ALPHA_BITS, 8);
+			glfwWindowHint(GLFW_DEPTH_BITS, 24);
+			glfwWindowHint(GLFW_STENCIL_BITS, 8);
 
-		if (args.offscreen) {
-			glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+			if (args.offscreen) {
+				glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+			}
+
+			_glfwWin = GLFWwindowptr(
+				glfwCreateWindow(
+					width, height, title.c_str(),
+					(args.fullscreen && !args.offscreen) ? glfwGetPrimaryMonitor() : NULL
+					, NULL ),
+				glfwDestroyWindow
+			);
+
+			if (_glfwWin == nullptr)
+				SIBR_ERR << "failed to create a glfw window (is your graphics driver updated ?)" << std::endl;
 		}
-
-		_glfwWin = GLFWwindowptr(
-			glfwCreateWindow(
-				width, height, title.c_str(),
-				(args.fullscreen && !args.offscreen) ? glfwGetPrimaryMonitor() : NULL
-				, NULL ), 
-			glfwDestroyWindow
-		);
-
-		if (_glfwWin == nullptr)
-			SIBR_ERR << "failed to create a glfw window (is your graphics driver updated ?)" << std::endl;
 
 		makeContextCurrent();
 
-		
-
-		//SR, TT fix for image size non divisible by 4
 		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 		glPixelStorei(GL_PACK_ALIGNMENT, 1);
 
-		//// Print available OpenGL version
-		GLint major, minor;
+		GLint major = 0;
+		GLint minor = 0;
 		glGetIntegerv(GL_MAJOR_VERSION, &major);
 		glGetIntegerv(GL_MINOR_VERSION, &minor);
 		SIBR_LOG << "OpenGL Version: " << glGetString(GL_VERSION)
@@ -317,82 +486,61 @@ namespace sibr
 		glewExperimental = GL_TRUE;
 		GLenum err = glewInit();
 #ifdef GLEW_EGL
-//		if (err != GLEW_OK && (!args.offscreen || err != GLEW_ERROR_NO_GLX_DISPLAY)) // Small hack for glew, this error occurs but does not concern offscreen
-		if (err != GLEW_OK && (!args.offscreen )) // Small hack for glew, this error occurs but does not concern offscreen
+		if (err != GLEW_OK && (!args.offscreen ))
 #else
 		if (err != GLEW_OK)
 #endif
 			SIBR_ERR << "cannot initialize GLEW (used to load OpenGL function)" << std::endl;
-		(void)glGetError(); // I notice that glew might do wrong things during its init()
-							// some drivers complain about it. So I reset OpenGL's errors to discard this.
+		(void)glGetError();
 
-		glfwSetWindowUserPointer(_glfwWin.get(), this);
-		/// \todo TODO: fix, width and height might be erroneous. SR
-		viewport(Viewport(0.f, 0.f, (float)width, (float)height));	/// \todo TODO: bind both
+		viewport(Viewport(0.f, 0.f, (float)width, (float)height));
 
-		_useVSync = args.vsync;
-		glfwSwapInterval(args.vsync);
-		glfwSetKeyCallback(_glfwWin.get(), glfwKeyboardCallback);
-		glfwSetScrollCallback(_glfwWin.get(), glfwMouseScrollCallback);
-		glfwSetMouseButtonCallback(_glfwWin.get(), glfwMouseButtonCallback);
-		glfwSetCursorPosCallback(_glfwWin.get(), glfwCursorPosCallback);
-		glfwSetWindowSizeCallback(_glfwWin.get(), glfwResizeCallback);
+		if (_glfwWin) {
+			glfwSetWindowUserPointer(_glfwWin.get(), this);
+			_size = size();
+			_useVSync = args.vsync;
+			glfwSwapInterval(args.vsync);
+			glfwSetKeyCallback(_glfwWin.get(), glfwKeyboardCallback);
+			glfwSetScrollCallback(_glfwWin.get(), glfwMouseScrollCallback);
+			glfwSetMouseButtonCallback(_glfwWin.get(), glfwMouseButtonCallback);
+			glfwSetCursorPosCallback(_glfwWin.get(), glfwCursorPosCallback);
+			glfwSetWindowSizeCallback(_glfwWin.get(), glfwResizeCallback);
+		} else {
+			_useVSync = false;
+		}
 
-		// SR: we don't use it by default because you won't get callstack/file/line info.
 		if(args.gl_debug) {
 			glEnable(GL_DEBUG_OUTPUT);
 			glDebugMessageCallback(glErrorCallback, nullptr);
 		}
 
 		if(_useGUI) {
-			//contextId
 			++Window::contextId;
-
-			// Setup ImGui binding
 			ImGui::CreateContext();
 			ImGui_ImplGlfwGL3_Init(_glfwWin.get(), false);
 			glfwSetCharCallback(_glfwWin.get(), ImGui_ImplGlfw_CharCallback);
-
 			ImGui_ImplGlfwGL3_NewFrame();
-
 			_windowImguiSettingsFilename = defaultSettingsFilename;
-
-			// Set user specific file for this particular window as default ini file
-			std::string iniFilename = std::string(getAppDataDirectory() + "/" + std::regex_replace(title, std::regex("[^0-9A-Za-z\\-_]"), "_") + ".ini").c_str();
+			std::string iniFilename = std::string(getAppDataDirectory() + "/" + std::regex_replace(title, std::regex("[^0-9A-Za-z\-_]"), "_") + ".ini").c_str();
 			char* iniFilenameCStr = new char[iniFilename.length()+1];
 			strcpy(iniFilenameCStr, iniFilename.c_str());
 			ImGui::GetIO().IniFilename = iniFilenameCStr;
-
 			loadSettings();
 		}
 
-		if(!args.offscreen) {
+		if(!args.offscreen && _glfwWin) {
 			_oldPosition = position();
 			_oldSize = size();
-
-			// Support for HiDPI on Windows. The default is 96.
-			// Compute the pixel density at the current definition.
 			int widthmm, heightmm;
 			glfwGetMonitorPhysicalSize(glfwGetPrimaryMonitor(), &widthmm, &heightmm);
 			const float defaultDPI = 96.0f;
 			sibr::Vector2i dsize = desktopSize();
-			
 			_scaling = sibr::clamp(std::round(dsize.x() / (widthmm / 25.4f) / defaultDPI), 1.0f, 2.0f);
-
 			if (_useGUI && args.hdpi) {
 				ImGui::GetStyle().ScaleAllSizes(scaling());
 				ImGui::GetIO().FontGlobalScale = scaling();
 			}
 		}
-
-		/** \todo
-		TODO: fix issue on some HiDPI screens + interaction with GUI labels generation.
-		// If we have a screen in HiDPI mode, scale the interface accordingly.
-		if (_scaling > 1.0f) {
-			ImGui::GetStyle().ScaleAllSizes(_scaling);
-			ImGui::GetIO().FontGlobalScale = _scaling;
-		}
-		*/
 	}
 
 	Vector2i		Window::desktopSize( void )
@@ -403,6 +551,11 @@ namespace sibr
 
 	Vector2i		Window::size( void ) const
 	{
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			return _size;
+		}
+#endif
 		Vector2i s;
 		glfwGetWindowSize(_glfwWin.get(), &s[0], &s[1]);
 		return s;
@@ -410,10 +563,21 @@ namespace sibr
 
 	void Window::position(const unsigned int x, const unsigned int y)
 	{
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			_position = Vector2i(x, y);
+			return;
+		}
+#endif
 		glfwSetWindowPos(_glfwWin.get(), x, y);
 	}
 
 	Vector2i Window::position() const {
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			return _position;
+		}
+#endif
 		Vector2i s;
 		glfwGetWindowPos(_glfwWin.get(), &s[0], &s[1]);
 		return s;
@@ -421,24 +585,41 @@ namespace sibr
 
 	bool			Window::isOpened( void ) const
 	{
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			return !_shouldClose;
+		}
+#endif
 		return (!_shouldClose && !glfwWindowShouldClose(_glfwWin.get()));
 	}
 
 	void			Window::close( void )
 	{
 		_shouldClose = true;
-		glfwSetWindowShouldClose(_glfwWin.get(), GL_TRUE);
+		if (_glfwWin) {
+			glfwSetWindowShouldClose(_glfwWin.get(), GL_TRUE);
+		}
 	}
 
 	bool Window::isFullscreen(void) const
 	{
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			return false;
+		}
+#endif
 		return glfwGetWindowMonitor(_glfwWin.get()) != NULL;
 	}
 
 	void Window::setFullscreen(const bool fullscreen) {
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			(void)fullscreen;
+			return;
+		}
+#endif
 		const bool currentState = isFullscreen();
 		if((fullscreen && currentState) || (!fullscreen && !currentState)) {
-			// Do nothing.
 			return;
 		}
 		if (fullscreen) {
@@ -447,8 +628,6 @@ namespace sibr
 			GLFWmonitor* monitor = glfwGetPrimaryMonitor();
 			const GLFWvidmode* mode = glfwGetVideoMode(monitor);
 			glfwSetWindowMonitor(_glfwWin.get(), monitor, 0, 0, mode->width, mode->height, mode->refreshRate);
-			// There is a bug in glfw (see https://github.com/glfw/glfw/issues/1072).
-			// We have to manually re-set the swap interval.
 			glfwSwapInterval(_useVSync ? 1 : 0);
 		} else {
 			glfwSetWindowMonitor(_glfwWin.get(), NULL, _oldPosition[0], _oldPosition[1], _oldSize[0], _oldSize[1], 0);
@@ -457,6 +636,13 @@ namespace sibr
 
 	void			Window::size( int w, int h )
 	{
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			_size = Vector2i(w, h);
+			viewport(Viewport(0.f, 0.f, static_cast<float>(w), static_cast<float>(h)));
+			return;
+		}
+#endif
 		glfwSetWindowSize(_glfwWin.get(), w, h);
 		Vector2i s = size();
 
@@ -464,14 +650,17 @@ namespace sibr
 			SIBR_WRG << "Attempting to resize the window to an unsuported resolution "
 			"(w = " << w << ", h = " << h << " ), using w = " << s[0] << ", h = " << s[1] << " instead." << std::endl;
 
-		// TT : should be the right thing to do, but might brake some old stuff
 		viewport(Viewport(0.f, 0.f, (float)(s[0]), (float)(s[1])));
-
-		//viewport(Viewport(0.f, 0.f, (float)(s[0]-1), (float)(s[1]-1))); // TODO: bind both
 	}
 
 	void Window::setFrameRate(int fps)
 	{
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			(void)fps;
+			return;
+		}
+#endif
 		if (fps == 60) {
 			glfwSwapInterval(1);
 		} else if (fps == 30) {
@@ -493,11 +682,22 @@ namespace sibr
 
 	void Window::setVsynced(const bool vsync) {
 		_useVSync = vsync;
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			return;
+		}
+#endif
 		glfwSwapInterval(_useVSync ? 1 : 0);
 	}
 
 	void				Window::enableCursor( bool enable )
 	{
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			(void)enable;
+			return;
+		}
+#endif
 		glfwSetInputMode(_glfwWin.get(), GLFW_CURSOR, enable? GLFW_CURSOR_NORMAL : GLFW_CURSOR_HIDDEN);
 	}
 

@@ -18,6 +18,10 @@
 #include "core/graphics/Texture.hpp"
 #include <core/system/CommandLineArgs.hpp>
 
+#ifdef GLEW_EGL
+#include <EGL/egl.h>
+#endif
+
 namespace sibr
 {
 
@@ -56,6 +60,7 @@ namespace sibr
 		 *\param defaultSettingsFilename default settings file for this specific window
 		 **/
 		Window(const std::string & title, const sibr::Vector2i & margins, const WindowArgs & args = {}, const std::string& defaultSettingsFilename = "");
+		~Window();
 
 		/** \return a pointer to the underlying GLFW window */
 		GLFWwindow *		GLFW(void);
@@ -196,17 +201,25 @@ namespace sibr
 			~AutoInitializer(void);
 			
 			const bool			_useGUI; ///< Should ImGui windows be displayed.
+			const bool			_useGLFWBackend; ///< Should GLFW be initialized for this window backend.
 		};
 
 		bool				_shouldClose; ///< Is the window marked as closed.
 		GLFWwindowptr		_glfwWin; ///< Undelrying GLF window.
 		Vector2i			_size; ///< Window size.
+		Vector2i			_position = Vector2i(0, 0); ///< Cached position for non-GLFW headless windows.
 		const bool			_useGUI; ///< Should ImGui windows be displayed.
 		bool				_useVSync; ///< is the window using vsync.
 		Vector2i			_oldPosition; ///< Backup for handling fullscreen/windowed mode restoration.
 		Vector2i			_oldSize; ///< Backup for handling fullscreen/windowed mode restoration.
 		Viewport			_viewport; ///< Current viewport.
 		float				_scaling = 1.0f; ///< Internal scaling for HiDPI screens.
+#ifdef GLEW_EGL
+		bool				_usesHeadlessEGL = false; ///< Use direct EGL pbuffer context instead of GLFW.
+		EGLDisplay			_eglDisplay = EGL_NO_DISPLAY; ///< Direct EGL display handle for headless mode.
+		EGLSurface			_eglSurface = EGL_NO_SURFACE; ///< Direct EGL pbuffer surface for headless mode.
+		EGLContext			_eglContext = EGL_NO_CONTEXT; ///< Direct EGL context for headless mode.
+#endif
 		// Must be placed add the end of member data .
 		AutoInitializer		_hiddenInit; ///< nifty counter used to auto-init window system
 		std::string			_defaultImguiSettingsFilename = "imgui_default.ini"; ///< string of default Imgui settings filename
@@ -215,14 +228,31 @@ namespace sibr
 
 	///// INLINES /////
 	inline void		Window::makeContextCurrent(void) {
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			eglMakeCurrent(_eglDisplay, _eglSurface, _eglSurface, _eglContext);
+			return;
+		}
+#endif
 		glfwMakeContextCurrent(_glfwWin.get());
 	}
 
 	inline void		Window::makeContextNull(void) {
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			eglMakeCurrent(_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+			return;
+		}
+#endif
 		glfwMakeContextCurrent(0);
 	}
 
 	inline GLFWwindow *		Window::getContextCurrent(void) {
+#ifdef GLEW_EGL
+		if (_usesHeadlessEGL) {
+			return nullptr;
+		}
+#endif
 		return glfwGetCurrentContext();
 	}
 
